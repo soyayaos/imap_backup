@@ -1,0 +1,53 @@
+
+#
+# dirs
+#
+build/
+.data/
+dist/
+.idea/
+logs/
+node_modules/
+__pycache__/
+.ssh/
+tmp/
+unsloth_compiled_cache/
+.vendor/
+vendor/
+.zig-cache/
+zig-out/
+#
+# files
+#
+*.bin
+*.crt
+*.db-shm
+*.db-wal
+.DS_Store
+*.elf
+.env
+*.key
+*.log
+*.o
+*.out
+*.pem
+*.pkl
+*.pkl.gz
+*.prof
+*.pt
+*.pth
+*.safetensors
+*.so
+*.tar
+*.tar.gz
+Thumbs.db
+*.tmp
+*.wasm
+#
+# custom dirs
+#
+imap_backup/
+#
+# custom files
+#
+
