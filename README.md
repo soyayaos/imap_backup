@@ -8,7 +8,7 @@ Utility for backing up mail from an IMAP server.
 
 ```bash
 make build
-./imap-backup.elf \
+./imap_backup.elf \
   --host="server.com" \
   --login="my@server.com" \
   --password="123"

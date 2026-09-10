@@ -29,6 +29,7 @@ func main() {
 	cmd.Flags().StringVar(&c.output, "output", "imap_backup", "")
 	cmd.Flags().Uint16Var(&c.port, "port", 143, "")
 	cmd.Flags().StringVar(&c.security, "security", "STARTTLS", "STARTTLS, SSL or PLAIN")
+	cmd.Flags().BoolVar(&c.debug, "debug", false, "print detailed connection and raw IMAP protocol debug logs")
 	if err := cmd.Execute(); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)

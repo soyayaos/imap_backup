@@ -15,3 +15,7 @@ check:
 	govulncheck ./... && \
 	staticcheck ./... && \
 	gosec ./...
+
+update:
+	go get -u ./...
+	go mod tidy

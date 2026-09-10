@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
+	"net"
 	"net/mail"
 	"os"
 	"path/filepath"
@@ -20,6 +23,9 @@ import (
 	"github.com/emersion/go-imap/client"
 )
 
+const connectTimeout = 30 * time.Second
+const progressInterval = 10
+
 type Attachment struct {
 	Filename string
 	Data     []byte
@@ -27,6 +33,7 @@ type Attachment struct {
 
 type IMAPBackup struct {
 	client       *client.Client
+	debug        bool
 	err          error
 	foldersSize  uint32
 	host         string
@@ -35,6 +42,7 @@ type IMAPBackup struct {
 	output       string
 	password     string
 	port         uint16
+	portMismatch bool
 	security     string // STARTTLS, SSL or PLAIN
 	status       *imap.MailboxStatus
 }
@@ -60,8 +68,12 @@ func (r *IMAPBackup) backup() {
 
 func (r *IMAPBackup) backupFolder(folder string) {
 	log.Println("Backing up folder", folder)
-	r.status, r.err = r.client.Select(folder, true)
-	r.checkErr()
+	status, err := r.client.Select(folder, true)
+	if err != nil {
+		log.Println("  Skipping folder (cannot select):", err)
+		return
+	}
+	r.status = status
 	log.Println("  Found", r.status.Messages, "messages")
 
 	if r.status.Messages == 0 {
@@ -74,15 +86,24 @@ func (r *IMAPBackup) backupFolder(folder string) {
 	items := []imap.FetchItem{section.FetchItem(), imap.FetchEnvelope, imap.FetchInternalDate}
 
 	messages := make(chan *imap.Message, r.messagesSize)
-	r.err = r.client.Fetch(seqSet, items, messages)
-	r.checkErr()
+	fetchDone := make(chan error, 1)
+	go func() {
+		fetchDone <- r.client.Fetch(seqSet, items, messages)
+	}()
 
+	total := r.status.Messages
 	count := 0
 	for message := range messages {
 		r.saveMessage(message, section, folder)
 		r.checkErr()
 		count++
+		if count%progressInterval == 0 || uint32(count) == total {
+			log.Printf("  Saved %d/%d messages", count, total)
+		}
 	}
+
+	r.err = <-fetchDone
+	r.checkErr()
 
 	log.Println("  Saved", count, "messages")
 }
@@ -157,7 +178,26 @@ func (r *IMAPBackup) checkErr() {
 
 func (r *IMAPBackup) connect() {
 	addr := fmt.Sprintf("%s:%d", r.host, r.port)
-	log.Println("Connecting to", addr)
+
+	r.checkSecurityPortMismatch()
+
+	log.Println("Resolving", r.host)
+	dnsCtx, dnsCancel := context.WithTimeout(context.Background(), connectTimeout)
+	ips, dnsErr := net.DefaultResolver.LookupHost(dnsCtx, r.host)
+	dnsCancel()
+	if dnsErr != nil {
+		log.Println("DNS lookup failed:", dnsErr)
+	} else {
+		log.Println("Resolved", r.host, "to", strings.Join(ips, ", "))
+	}
+
+	log.Printf("Connecting to %s (security: %s)", addr, r.security)
+	dialer := &net.Dialer{Timeout: connectTimeout}
+	dialStart := time.Now()
+	conn, err := dialer.DialContext(context.Background(), "tcp", addr)
+	r.err = err
+	r.checkErr()
+	log.Printf("TCP connected: local=%s remote=%s (took %s)", conn.LocalAddr(), conn.RemoteAddr(), time.Since(dialStart))
 
 	tlsConfig := &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -166,24 +206,127 @@ func (r *IMAPBackup) connect() {
 
 	switch r.security {
 	case "SSL":
-		r.client, r.err = client.DialTLS(addr, tlsConfig)
-	case "STARTTLS":
-		r.client, r.err = client.Dial(addr)
+		tlsConn := tls.Client(conn, tlsConfig)
+		r.err = r.tlsHandshake(tlsConn)
 		r.checkErr()
+		r.err = tlsConn.SetDeadline(time.Now().Add(connectTimeout))
+		r.checkErr()
+		r.client, r.err = client.New(tlsConn)
+		r.explainConnectErr(r.err)
+		r.checkErr()
+		r.err = tlsConn.SetDeadline(time.Time{})
+		r.checkErr()
+	case "STARTTLS":
+		r.err = conn.SetDeadline(time.Now().Add(connectTimeout))
+		r.checkErr()
+		r.client, r.err = client.New(conn)
+		r.explainConnectErr(r.err)
+		r.checkErr()
+		log.Println("Sending STARTTLS")
+		startTLSStart := time.Now()
 		r.err = r.client.StartTLS(tlsConfig)
+		r.explainConnectErr(r.err)
+		r.checkErr()
+		log.Printf("STARTTLS negotiated in %s", time.Since(startTLSStart))
+		r.err = conn.SetDeadline(time.Time{})
+		r.checkErr()
 	case "PLAIN":
-		r.client, r.err = client.Dial(addr)
+		r.err = conn.SetDeadline(time.Now().Add(connectTimeout))
+		r.checkErr()
+		r.client, r.err = client.New(conn)
+		r.explainConnectErr(r.err)
+		r.checkErr()
+		r.err = conn.SetDeadline(time.Time{})
+		r.checkErr()
 	default:
 		r.err = fmt.Errorf("unknown auth type: %s", r.security)
 	}
 	r.checkErr()
 	log.Println("Connected")
 
+	if r.debug {
+		log.Println("Debug mode: dumping raw IMAP traffic to stderr (includes your login and password, do not share these logs)")
+		r.client.SetDebug(os.Stderr)
+	}
+
 	log.Println("Logging in")
 	r.err = r.client.Login(r.login, r.password)
 	r.checkErr()
 	log.Println("Logged in")
 
+}
+
+// tlsHandshake performs the TLS handshake explicitly (instead of letting it
+// happen lazily on first read/write) so failures and timeouts can be
+// attributed to this step and reported with connection details.
+func (r *IMAPBackup) tlsHandshake(conn *tls.Conn) error {
+	if err := conn.SetDeadline(time.Now().Add(connectTimeout)); err != nil {
+		return err
+	}
+
+	log.Println("Starting TLS handshake")
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
+	defer cancel()
+	if err := conn.HandshakeContext(ctx); err != nil {
+		return fmt.Errorf("TLS handshake failed after %s: %w", time.Since(start), err)
+	}
+	log.Printf("TLS handshake completed in %s", time.Since(start))
+
+	state := conn.ConnectionState()
+	log.Printf("TLS version=%s cipher=%s alpn=%q", tls.VersionName(state.Version), tls.CipherSuiteName(state.CipherSuite), state.NegotiatedProtocol)
+	for i, cert := range state.PeerCertificates {
+		log.Printf("Peer certificate[%d]: subject=%q issuer=%q notAfter=%s", i, cert.Subject, cert.Issuer, cert.NotAfter.Format(time.RFC3339))
+	}
+
+	return conn.SetDeadline(time.Time{})
+}
+
+// wellKnownImplicitTLSPorts are ports that, by convention, expect the server
+// to start speaking TLS immediately (as opposed to STARTTLS, where the
+// server speaks a plaintext greeting first and TLS is negotiated in-band).
+var wellKnownImplicitTLSPorts = map[uint16]bool{
+	993: true, // IMAPS
+}
+
+// checkSecurityPortMismatch warns up front about a security/port combination
+// that is guaranteed to hang or fail: with STARTTLS/PLAIN the client waits
+// to read a plaintext greeting first, but a server on an implicit-TLS port
+// (e.g. 993) starts speaking TLS immediately and won't send one - both sides
+// end up waiting on each other until some timeout tears down the connection,
+// which otherwise just looks like an unexplained "EOF" after several seconds.
+func (r *IMAPBackup) checkSecurityPortMismatch() {
+	switch {
+	case r.security != "SSL" && wellKnownImplicitTLSPorts[r.port]:
+		r.portMismatch = true
+		log.Printf("Warning: port %d is the standard implicit-TLS port for IMAP, but --security=%s was given.", r.port, r.security)
+		log.Println("Warning: the server will start speaking TLS immediately, while this client waits for a plaintext greeting first - neither side will speak, so the connection will hang and eventually be torn down (surfacing as an EOF).")
+		log.Println("Warning: use --security SSL for this port, or connect to port 143 with --security STARTTLS instead.")
+	case r.security == "SSL" && !wellKnownImplicitTLSPorts[r.port]:
+		r.portMismatch = true
+		log.Printf("Warning: --security=SSL expects the server to start TLS immediately, but port %d is not a well-known implicit-TLS port (993).", r.port)
+		log.Println("Warning: if this server only supports STARTTLS on this port, the handshake will fail. Use --security STARTTLS, or connect to port 993 with --security SSL instead.")
+	}
+}
+
+// explainConnectErr adds a diagnostic hint to errors that commonly indicate
+// the encrypted connection is being interfered with (e.g. by a firewall or
+// proxy doing SNI-based filtering), which otherwise just surface as a bare
+// "EOF" or "connection reset" with no actionable information. If a
+// security/port mismatch was already flagged, that is almost certainly the
+// real cause, so the generic network hint is skipped to avoid confusion.
+func (r *IMAPBackup) explainConnectErr(err error) {
+	if err == nil {
+		return
+	}
+	if r.portMismatch {
+		return
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.DeadlineExceeded) {
+		log.Println("Hint: the TCP connection succeeded but the server closed it (or stopped responding) before completing the IMAP/TLS handshake.")
+		log.Println("Hint: this typically means a firewall, proxy, or DPI system between you and the server is blocking or resetting the encrypted connection (often based on the TLS SNI hostname), even though plain TCP (e.g. telnet) reaches the server fine.")
+		log.Println("Hint: try again from a different network, or through a VPN/proxy, to confirm.")
+	}
 }
 
 func (r *IMAPBackup) decodeBytes(data []byte, encoding string) []byte {
@@ -498,16 +641,16 @@ func (r *IMAPBackup) toHTML(text string, envelope *imap.Envelope) string {
 		sb.WriteString("<div class=\"header\">\n")
 
 		if len(envelope.From) > 0 {
-			sb.WriteString(fmt.Sprintf("<p><strong>From:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.From))))
+			fmt.Fprintf(&sb, "<p><strong>From:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.From)))
 		}
 		if len(envelope.To) > 0 {
-			sb.WriteString(fmt.Sprintf("<p><strong>To:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.To))))
+			fmt.Fprintf(&sb, "<p><strong>To:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.To)))
 		}
 		if len(envelope.Cc) > 0 {
-			sb.WriteString(fmt.Sprintf("<p><strong>Cc:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.Cc))))
+			fmt.Fprintf(&sb, "<p><strong>Cc:</strong> %s</p>\n", html.EscapeString(r.formatAddresses(envelope.Cc)))
 		}
-		sb.WriteString(fmt.Sprintf("<p><strong>Date:</strong> %s</p>\n", html.EscapeString(envelope.Date.Format(time.RFC1123))))
-		sb.WriteString(fmt.Sprintf("<p><strong>Subject:</strong> %s</p>\n", html.EscapeString(envelope.Subject)))
+		fmt.Fprintf(&sb, "<p><strong>Date:</strong> %s</p>\n", html.EscapeString(envelope.Date.Format(time.RFC1123)))
+		fmt.Fprintf(&sb, "<p><strong>Subject:</strong> %s</p>\n", html.EscapeString(envelope.Subject))
 
 		sb.WriteString("</div>\n")
 	}
